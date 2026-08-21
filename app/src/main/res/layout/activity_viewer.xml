@@ -3,8 +3,7 @@
     android:id="@+id/viewerRoot"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
-    android:background="@color/black"
-    android:keepScreenOn="true">
+    android:background="@color/black">
 
     <SurfaceView
         android:id="@+id/surfaceView"
@@ -19,7 +18,39 @@
         android:layout_gravity="center"
         android:textColor="@color/white"
         android:textSize="16sp"
-        android:text="Starting…" />
+        android:text="@string/status_starting" />
+
+    <com.localdex.DexInputEditText
+        android:id="@+id/dexInput"
+        android:layout_width="1dp"
+        android:layout_height="1dp"
+        android:layout_gravity="top|start"
+        android:alpha="0.01"
+        android:importantForAutofill="no"
+        android:visibility="visible" />
+
+    <ImageButton
+        android:id="@+id/keyboardButton"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:layout_gravity="top|start"
+        android:layout_margin="12dp"
+        android:alpha="0.5"
+        android:background="@drawable/close_button_bg"
+        android:contentDescription="@string/open_keyboard"
+        android:src="@android:drawable/ic_menu_edit" />
+
+    <ImageButton
+        android:id="@+id/pasteButton"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="60dp"
+        android:layout_marginTop="12dp"
+        android:alpha="0.5"
+        android:background="@drawable/close_button_bg"
+        android:contentDescription="@string/paste_clipboard"
+        android:src="@android:drawable/ic_menu_set_as" />
 
     <ImageButton
         android:id="@+id/closeButton"
@@ -29,6 +60,6 @@
         android:layout_margin="12dp"
         android:alpha="0.5"
         android:background="@drawable/close_button_bg"
-        android:contentDescription="Stop DeX"
+        android:contentDescription="@string/stop_dex"
         android:src="@android:drawable/ic_menu_close_clear_cancel" />
 </FrameLayout>

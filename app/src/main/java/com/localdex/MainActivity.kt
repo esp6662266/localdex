@@ -1,15 +1,21 @@
 package com.localdex
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.View
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.localdex.scrcpy.ScrcpySession
 import kotlinx.coroutines.Dispatchers
@@ -18,10 +24,15 @@ import kotlinx.coroutines.withContext
 
 class MainActivity : AppCompatActivity() {
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { checkStatus(forceCheck = true) }
+
     private lateinit var statusText: TextView
     private lateinit var actionButton: Button
     private lateinit var refreshButton: Button
     private lateinit var configGroup: View
+    private lateinit var autoFitDisplay: CheckBox
     private lateinit var displaySpecField: EditText
     private lateinit var startButton: Button
     private lateinit var viewerButton: Button
@@ -35,12 +46,19 @@ class MainActivity : AppCompatActivity() {
         actionButton = findViewById(R.id.actionButton)
         refreshButton = findViewById(R.id.refreshButton)
         configGroup = findViewById(R.id.configGroup)
+        autoFitDisplay = findViewById(R.id.autoFitDisplay)
         displaySpecField = findViewById(R.id.displaySpecField)
         startButton = findViewById(R.id.startButton)
         viewerButton = findViewById(R.id.viewerButton)
         stopButton = findViewById(R.id.stopButton)
 
         displaySpecField.setText(Prefs.getDisplaySpec(this))
+        autoFitDisplay.isChecked = Prefs.isAutoFitDisplay(this)
+        autoFitDisplay.setOnCheckedChangeListener { _, enabled ->
+            Prefs.setAutoFitDisplay(this, enabled)
+            updateAutoFitDisplaySpec()
+        }
+        updateAutoFitDisplaySpec()
 
         refreshButton.setOnClickListener { checkStatus(forceCheck = true) }
         startButton.setOnClickListener { startDex() }
@@ -83,46 +101,22 @@ class MainActivity : AppCompatActivity() {
                     showConnectedState()
                     stopService(Intent(this@MainActivity, PairingInputService::class.java))
                     Prefs.setHasPairedBefore(this@MainActivity)
-                    acquireWirelessDebuggingPermission()
                 }
-                else -> {
-                    // Holding WRITE_SECURE_SETTINGS lets us switch wireless debugging
-                    // back on ourselves (it turns off on reboot / network change).
-                    if (Prefs.hasPairedBefore(this@MainActivity) &&
-                        !WirelessDebugging.isEnabled(this@MainActivity) &&
-                        WirelessDebugging.canToggle(this@MainActivity)
-                    ) {
-                        statusText.text = "Turning wireless debugging on…"
-                        val enabled = WirelessDebugging.enable(this@MainActivity)
-                        if (enabled) {
-                            checkStatus(forceCheck = true)
-                            return@launch
-                        }
-                    }
-                    showSetupChecklist()
-                }
+                else -> showSetupChecklist()
             }
-        }
-    }
-
-    private fun acquireWirelessDebuggingPermission() {
-        if (permissionGrantAttempted || WirelessDebugging.canToggle(this)) return
-        permissionGrantAttempted = true
-        lifecycleScope.launch {
-            WirelessDebugging.tryAcquireTogglePermission(this@MainActivity)
         }
     }
 
     private fun showRunningState() {
         val displayId = ScrcpySession.current?.displayId ?: -1
         statusText.text = if (displayId >= 0) {
-            "🖥️ DeX is running on display $displayId.\n\n" +
-                "From a computer on the same adb connection you can open the same " +
-                "desktop with:\n\nscrcpy --display-id=$displayId"
+            "🖥️ DeX가 실행 중입니다. (화면 $displayId)\n\n" +
+                "같은 ADB 연결의 컴퓨터에서도 열 수 있습니다:\n\n" +
+                "scrcpy --display-id=$displayId"
         } else {
             // The display id arrives from the server log moments after start.
             statusText.postDelayed({ if (ScrcpySession.current != null) checkStatus() }, 1000)
-            "🖥️ DeX session is starting…"
+            "🖥️ DeX 세션 시작 중…"
         }
         actionButton.visibility = View.GONE
         refreshButton.visibility = View.GONE
@@ -133,9 +127,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showConnectedState() {
-        statusText.text = "✅ ADB connected.\n\n" +
-            "Display spec is WIDTHxHEIGHT/DPI — lower DPI means more room, higher " +
-            "DPI means bigger UI."
+        updateAutoFitDisplaySpec()
+        statusText.text = "✅ ADB가 연결됐습니다.\n\n" + if (autoFitDisplay.isChecked) {
+            "회전·접기·펼침 상태에 맞춰 DeX 화면이 자동으로 변경됩니다."
+        } else {
+            "화면 설정은 WIDTHxHEIGHT/DPI 형식입니다. DPI가 낮으면 공간이 " +
+                "넓어지고, 높으면 글자와 아이콘이 커집니다."
+        }
         actionButton.visibility = View.GONE
         refreshButton.visibility = View.VISIBLE
         configGroup.visibility = View.VISIBLE
@@ -153,52 +151,61 @@ class MainActivity : AppCompatActivity() {
         val step3 = if (devModeEnabled && notificationsEnabled) "⬜" else "⚪"
 
         statusText.text = buildString {
-            append("Setup Progress:\n\n")
-            append("$step1 Step 1: Enable Developer Options\n")
+            append("설정 진행 상태:\n\n")
+            append("$step1 1단계: 개발자 옵션 켜기\n")
             if (!devModeEnabled) {
-                append("   • Settings → About phone → Software information\n")
-                append("   • Tap \"Build number\" 7 times\n\n")
+                append("   • 설정 → 휴대전화 정보 → 소프트웨어 정보\n")
+                append("   • 빌드번호를 7번 누르세요.\n\n")
             } else {
-                append("   Complete!\n\n")
+                append("   완료!\n\n")
             }
-            append("$step2 Step 2: Enable Notifications\n")
+            append("$step2 2단계: 알림 허용\n")
             if (!notificationsEnabled) {
-                append("   • Required to enter pairing codes\n\n")
+                append("   • 페어링 코드 입력에 필요합니다.\n\n")
             } else {
-                append("   Complete!\n\n")
+                append("   완료!\n\n")
             }
-            append("$step3 Step 3: Pair with Wireless ADB\n")
+            append("$step3 3단계: 무선 ADB 페어링\n")
             if (devModeEnabled && notificationsEnabled) {
-                append("   • Tap \"Start Pairing\" below\n")
-                append("   • In Wireless debugging, tap \"Pair device with pairing code\"\n")
-                append("   • Enter the code in the LocalDex notification\n")
+                append("   • 아래의 '페어링 시작'을 누르세요.\n")
+                append("   • 무선 디버깅에서 '페어링 코드로 기기 페어링'을 누르세요.\n")
+                append("   • LocalDex 알림에 6자리 코드를 입력하세요.\n")
             } else {
-                append("   Complete previous steps first\n")
+                append("   이전 단계를 먼저 완료하세요.\n")
             }
         }
 
         when {
             !devModeEnabled -> {
-                actionButton.text = "Open Settings"
+                actionButton.setText(R.string.open_settings)
                 actionButton.setOnClickListener {
                     try {
                         startActivity(Intent(Settings.ACTION_SETTINGS))
                     } catch (e: Exception) {
-                        Toast.makeText(this, "Please open Settings manually", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "설정 앱을 직접 열어주세요.", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
             !notificationsEnabled -> {
-                actionButton.text = "Enable Notifications"
+                actionButton.setText(R.string.allow_notifications)
                 actionButton.setOnClickListener {
-                    startActivity(
-                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-                            .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-                    )
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    } else {
+                        startActivity(
+                            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        )
+                    }
                 }
             }
             else -> {
-                actionButton.text = "Start Pairing"
+                actionButton.setText(R.string.start_pairing)
                 actionButton.setOnClickListener { startPairing() }
             }
         }
@@ -212,7 +219,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startPairing() {
-        startService(Intent(this, PairingInputService::class.java))
+        ContextCompat.startForegroundService(this, Intent(this, PairingInputService::class.java))
         try {
             startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
         } catch (e: Exception) {
@@ -221,7 +228,7 @@ class MainActivity : AppCompatActivity() {
             } catch (ex: Exception) {
                 Toast.makeText(
                     this,
-                    "Open Settings → Developer options → Wireless debugging manually",
+                    "설정 → 개발자 옵션 → 무선 디버깅을 직접 열어주세요.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -229,15 +236,42 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startDex() {
+        updateAutoFitDisplaySpec()
         val spec = displaySpecField.text.toString().trim()
         if (!Regex("\\d{3,4}x\\d{3,4}/\\d{2,3}").matches(spec)) {
-            Toast.makeText(this, "Display spec must look like 1920x1440/240", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "화면 설정을 1920x1440/240 형식으로 입력하세요.", Toast.LENGTH_LONG).show()
             return
         }
         Prefs.setDisplaySpec(this, spec)
 
         DexService.start(this)
         startActivity(Intent(this, ViewerActivity::class.java))
+    }
+
+    /**
+     * Uses the full physical window bounds, including areas hidden by the immersive
+     * viewer. Width/height are kept even because H.264 encoders require even sizes.
+     * DPI remains user-selectable through manual mode.
+     */
+    private fun updateAutoFitDisplaySpec() {
+        val enabled = autoFitDisplay.isChecked
+        displaySpecField.isEnabled = !enabled
+        displaySpecField.alpha = if (enabled) 0.65f else 1f
+        if (!enabled) return
+
+        val current = displaySpecField.text.toString().trim()
+        val dpi = current.substringAfter('/', "240").toIntOrNull()?.coerceIn(72, 640) ?: 240
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val width = bounds.width().coerceAtLeast(2).let { it - it % 2 }
+        val height = bounds.height().coerceAtLeast(2).let { it - it % 2 }
+        // Samsung's secondary launcher renders a black desktop when a new virtual
+        // display is born portrait. Always create it landscape; ViewerActivity rotates
+        // the live display when the phone itself is portrait.
+        val landscapeWidth = maxOf(width, height)
+        val landscapeHeight = minOf(width, height)
+        val spec = "${landscapeWidth}x${landscapeHeight}/$dpi"
+        displaySpecField.setText(spec)
+        Prefs.setDisplaySpec(this, spec)
     }
 
     private fun isDeveloperOptionsEnabled(): Boolean {
@@ -256,7 +290,5 @@ class MainActivity : AppCompatActivity() {
         /** Set by [PairingInputService] when it brings the app forward after pairing. */
         const val EXTRA_FROM_PAIRING = "com.localdex.FROM_PAIRING"
 
-        // Only try the self-grant once per session.
-        private var permissionGrantAttempted = false
     }
 }

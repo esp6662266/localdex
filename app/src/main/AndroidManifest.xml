@@ -1,23 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-
-    <!--
-        Lets LocalDex switch Wireless debugging back on by itself. Not grantable at
-        install time; the app grants it to itself over ADB once paired (see
-        WirelessDebugging). Harmless when never granted.
-    -->
-    <uses-permission
-        android:name="android.permission.WRITE_SECURE_SETTINGS"
-        tools:ignore="ProtectedPermissions" />
-
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -49,15 +39,25 @@
         <!-- Owns the DeX session; its notification is the guaranteed stop switch. -->
         <service
             android:name=".DexService"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started local DeX virtual display and interactive control session" />
+        </service>
 
         <!--
-            Pairing input service with RemoteInput. No foregroundServiceType: at
-            targetSdk 30 the platform does not require one (see anyapk's notes).
+            Short, user-started pairing flow with RemoteInput. It does not fit another
+            foreground-service category, so Android 14+ requires specialUse.
         -->
         <service
             android:name=".PairingInputService"
-            android:exported="false" />
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started local wireless ADB pairing-code session" />
+        </service>
 
         <receiver
             android:name=".PairingInputReceiver"

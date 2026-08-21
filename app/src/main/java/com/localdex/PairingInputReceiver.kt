@@ -33,7 +33,7 @@ class PairingInputReceiver : BroadcastReceiver() {
             .orEmpty()
 
         if (input.isEmpty()) {
-            Toast.makeText(context, "Enter the 6-digit pairing code", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, "6자리 페어링 코드를 입력하세요.", Toast.LENGTH_SHORT).show()
             return
         }
 

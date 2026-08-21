@@ -16,7 +16,7 @@
             android:layout_height="wrap_content"
             android:textSize="15sp"
             android:lineSpacingExtra="2dp"
-            android:text="Checking status…" />
+            android:text="@string/status_checking" />
 
         <Button
             android:id="@+id/actionButton"
@@ -36,8 +36,15 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="Display (WIDTHxHEIGHT/DPI)"
+                android:text="@string/display_spec_label"
                 android:textStyle="bold" />
+
+            <CheckBox
+                android:id="@+id/autoFitDisplay"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/auto_fit_display" />
 
             <EditText
                 android:id="@+id/displaySpecField"
@@ -52,7 +59,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="Start DeX"
+            android:text="@string/start_dex"
             android:visibility="gone" />
 
         <Button
@@ -60,7 +67,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="16dp"
-            android:text="Open Viewer"
+            android:text="@string/open_viewer"
             android:visibility="gone" />
 
         <Button
@@ -68,7 +75,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="Stop DeX"
+            android:text="@string/stop_dex"
             android:visibility="gone" />
 
         <Button
@@ -77,6 +84,6 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="24dp"
             style="?android:attr/borderlessButtonStyle"
-            android:text="Refresh Status" />
+            android:text="@string/refresh_status" />
     </LinearLayout>
 </ScrollView>

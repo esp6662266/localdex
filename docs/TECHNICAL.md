@@ -7,7 +7,7 @@ floating overlay window.
 
 ```
 LocalDex app ──(ADB over TLS, loopback)──▶ adbd
-    │  1. push scrcpy-server v4.1 to /data/local/tmp
+    │  1. reuse or push a hash-keyed scrcpy-server v4.1 cache
     │  2. app_process … com.genymobile.scrcpy.Server new_display=1920x1440/240
     │  3. wm set-display-windowing-mode -d <id> 5   (force freeform)
     │  4. open ADB streams to localabstract:scrcpy_<scid>
@@ -32,17 +32,16 @@ Ported from [anyapk](https://github.com/sam1am/anyapk):
   regenerates).
 - A custom **Conscrypt** build is required: the SPAKE2 pairing secret is
   derived from the TLS exporter, which stock TLS stacks don't expose to apps.
-- After the first successful connection the app grants itself
-  `WRITE_SECURE_SETTINGS` via `pm grant` (allowed for this permission because
-  it's declared `development`), so it can re-enable wireless debugging after a
-  reboot or network change without a trip to Settings.
+- This local safety build deliberately does not request or self-grant
+  `WRITE_SECURE_SETTINGS`. If Android disables wireless debugging after a
+  reboot or network change, the user turns it back on manually.
 
 ## The display: virtual, with freeform forced
 
 The session starts the bundled scrcpy server with `new_display=<WxH/DPI>`,
 which creates a trusted virtual display owned by shell. Virtual displays have
 two big advantages over the `overlay_display_devices` approach: **no preview
-window on the main screen**, and **no global settings modified**.
+window on the main screen**, and no persistent overlay-display setting.
 
 But on Android 16 QPR2+ (the base of One UI 8.5/9), freeform windowing no
 longer activates on app-created virtual displays
@@ -61,6 +60,20 @@ LocalDex parses the display id from the server's `New display: … (id=N)` log
 line and runs this automatically. Verified on One UI 9: the display comes up
 `fullscreen` and flips to `freeform`, after which apps open as movable,
 resizable windows with AOSP drag-handle decor.
+
+The standard global `enable_freeform_support` developer option is enabled only
+for the session. Its previous value is saved to persistent app preferences before
+the change and restored on normal stop. If Android kills the process during an
+update or crash, the next session first recovers the pending original value. This
+prevents LocalDex from silently leaving the global option changed.
+
+While the viewer is open, its fullscreen bounds are the source of truth for
+the active phone panel. Rotation and fold/unfold changes are debounced. The
+virtual display keeps a landscape base size (Samsung's secondary launcher
+renders black if the display itself is created portrait), and portrait mode is
+produced with `wm user-rotation`. scrcpy emits a new video-session packet and
+the decoder reconfigures in place, so the desktop and its open windows survive
+the size change. Automatic fitting can be disabled for a fixed display.
 
 ### Why not an overlay display?
 
@@ -84,19 +97,26 @@ device:
 
 The server binary is the official
 [scrcpy release](https://github.com/Genymobile/scrcpy/releases) v4.1, bundled
-as `app/src/main/assets/scrcpy-server` and pushed to
-`/data/local/tmp/localdex-scrcpy-server.jar` each session. The client half of
+as `app/src/main/assets/scrcpy-server`. LocalDex names the remote copy with the
+asset's SHA-256 prefix and starts scrcpy with `cleanup=false`, so unchanged
+builds reuse the verified cache. The upload reader returns as soon as its shell
+completion marker arrives instead of waiting for the old 30-second timeout. The client half of
 the protocol is implemented in `app/src/main/java/com/localdex/scrcpy/`:
 
 - **Server start** (over an ADB `shell:` stream):
   `CLASSPATH=… app_process / com.genymobile.scrcpy.Server 4.1 scid=<8hex>
   log_level=info video=true audio=false control=true video_codec=h264
-  tunnel_forward=true send_device_meta=false send_dummy_byte=false
+  tunnel_forward=true send_device_meta=false send_dummy_byte=false cleanup=false
   new_display=<spec>`. The version argument must exactly match the bundled
   server. With `tunnel_forward=true` the server listens on the abstract socket
   `scrcpy_<scid>`; the app opens two ADB streams to
   `localabstract:scrcpy_<scid>` (video, then control) — the same mechanism
   `adb forward` uses.
+- **Audio ownership**: LocalDex deliberately starts the server with
+  `audio=false`. Capturing the output from an on-device viewer can mute the
+  phone's direct playback or feed delayed audio back into another mirror.
+  Audio therefore stays on Android's normal output path; a Mac mirror that
+  also needs sound should use scrcpy playback duplication.
 - **Video stream framing** (v4.1): a 4-byte codec id (`"h264"`), then packets
   with 12-byte headers. If the first byte's MSB is set it's a *session packet*
   (4B flags, 4B width, 4B height — sent at capture start/rotation); otherwise
@@ -107,7 +127,12 @@ the protocol is implemented in `app/src/main/java/com/localdex/scrcpy/`:
 - **Control messages**: `INJECT_TOUCH_EVENT` (32 bytes), `INJECT_KEYCODE`
   (14 bytes), `INJECT_SCROLL_EVENT` (21 bytes; scroll values are i16
   fixed-point over the range [-16, 16]). Device messages arriving on the
-  control socket (clipboard etc.) are drained and discarded.
+  control socket messages are framed and parsed for clipboard synchronization.
+
+Audio uses scrcpy raw PCM packets (48 kHz, stereo, signed 16-bit little-endian)
+and an Android `AudioTrack`. LocalDex playback opts out of playback capture to
+avoid capturing itself. The viewer forwards physical key events directly and
+uses a hidden IME target so composed Hangul is sent only after composition.
 
 ## Input model: virtual mouse
 
@@ -147,3 +172,6 @@ scrcpy --display-id=<N>                           # view the same desktop from a
 - Windows launched *before* the freeform forcing lands stay fullscreen; the
   app applies the mode before the viewer becomes interactive, so in practice
   everything the user opens is freeform.
+- The app targets Android 16 / API 36. Both user-started foreground services
+  declare `specialUse`, the matching permission, and a manifest use-case
+  description; notifications use Android's runtime permission flow.

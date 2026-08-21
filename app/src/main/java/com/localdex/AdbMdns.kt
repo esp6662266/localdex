@@ -14,13 +14,14 @@ import java.net.ServerSocket
 
 @RequiresApi(Build.VERSION_CODES.R)
 class AdbMdns(
-    context: Context, private val serviceType: String,
+    private val context: Context, private val serviceType: String,
     private val observer: Observer<Int>
 ) {
 
     private var registered = false
     private var running = false
     private var serviceName: String? = null
+    private val serviceInfoCallbacks = mutableMapOf<String, NsdManager.ServiceInfoCallback>()
     private val listener = DiscoveryListener(this)
     private val nsdManager: NsdManager = context.getSystemService(NsdManager::class.java)
 
@@ -46,6 +47,16 @@ class AdbMdns(
         } catch (e: IllegalArgumentException) {
             Log.w(TAG, "Discovery listener was already unregistered", e)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            serviceInfoCallbacks.values.toList().forEach { callback ->
+                try {
+                    nsdManager.unregisterServiceInfoCallback(callback)
+                } catch (e: IllegalArgumentException) {
+                    Log.v(TAG, "Service info callback was already unregistered", e)
+                }
+            }
+            serviceInfoCallbacks.clear()
+        }
     }
 
     private fun onDiscoveryStart() {
@@ -62,20 +73,47 @@ class AdbMdns(
     }
 
     private fun onServiceFound(info: NsdServiceInfo) {
-        nsdManager.resolveService(info, ResolveListener(this))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            if (serviceInfoCallbacks.containsKey(info.serviceName)) return
+            val callback = ServiceCallback(this, info.serviceName)
+            serviceInfoCallbacks[info.serviceName] = callback
+            nsdManager.registerServiceInfoCallback(info, context.mainExecutor, callback)
+        } else {
+            resolveLegacy(info)
+        }
     }
 
     private fun onServiceLost(info: NsdServiceInfo) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            serviceInfoCallbacks.remove(info.serviceName)?.let { callback ->
+                try {
+                    nsdManager.unregisterServiceInfoCallback(callback)
+                } catch (e: IllegalArgumentException) {
+                    Log.v(TAG, "Service info callback was already unregistered", e)
+                }
+            }
+        }
         if (info.serviceName == serviceName) observer.onChanged(-1)
     }
 
+    @Suppress("DEPRECATION")
+    private fun resolveLegacy(info: NsdServiceInfo) {
+        nsdManager.resolveService(info, ResolveListener(this))
+    }
+
+    @Suppress("DEPRECATION")
     private fun onServiceResolved(resolvedService: NsdServiceInfo) {
+        val resolvedAddresses = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            resolvedService.hostAddresses
+        } else {
+            listOf(resolvedService.host)
+        }
         if (running && NetworkInterface.getNetworkInterfaces()
                 .asSequence()
                 .any { networkInterface ->
                     networkInterface.inetAddresses
                         .asSequence()
-                        .any { resolvedService.host.hostAddress == it.hostAddress }
+                        .any { local -> resolvedAddresses.any { it.hostAddress == local.hostAddress } }
                 }
             && isPortAvailable(resolvedService.port)
         ) {
@@ -134,6 +172,27 @@ class AdbMdns(
             adbMdns.onServiceResolved(nsdServiceInfo)
         }
 
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    internal class ServiceCallback(
+        private val adbMdns: AdbMdns,
+        private val discoveredName: String
+    ) : NsdManager.ServiceInfoCallback {
+        override fun onServiceInfoCallbackRegistrationFailed(errorCode: Int) {
+            adbMdns.serviceInfoCallbacks.remove(discoveredName)
+            Log.w(TAG, "Service info callback registration failed: $errorCode")
+        }
+
+        override fun onServiceUpdated(serviceInfo: NsdServiceInfo) {
+            adbMdns.onServiceResolved(serviceInfo)
+        }
+
+        override fun onServiceLost() {
+            if (adbMdns.serviceName == discoveredName) adbMdns.observer.onChanged(-1)
+        }
+
+        override fun onServiceInfoCallbackUnregistered() = Unit
     }
 
     companion object {

@@ -3,10 +3,12 @@ package com.localdex.scrcpy
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
+import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.LinkedBlockingQueue
 
 /**
@@ -27,13 +29,22 @@ import java.util.concurrent.LinkedBlockingQueue
 class Controller(
     private val output: OutputStream,
     private val input: InputStream,
+    private val onClipboard: (String) -> Unit = {},
 ) {
     companion object {
         private const val TAG = "Controller"
 
         private const val TYPE_INJECT_KEYCODE = 0
+        private const val TYPE_INJECT_TEXT = 1
         private const val TYPE_INJECT_TOUCH_EVENT = 2
         private const val TYPE_INJECT_SCROLL_EVENT = 3
+        private const val TYPE_SET_CLIPBOARD = 9
+
+        private const val DEVICE_MSG_CLIPBOARD = 0
+        private const val DEVICE_MSG_ACK_CLIPBOARD = 1
+        private const val DEVICE_MSG_UHID_OUTPUT = 2
+        private const val MAX_INJECT_TEXT_BYTES = 300
+        private const val MAX_CLIPBOARD_BYTES = (1 shl 18) - 14
 
         private const val POINTER_ID_MOUSE = -1L
         private const val BUTTON_PRIMARY = 1 // MotionEvent.BUTTON_PRIMARY
@@ -61,16 +72,34 @@ class Controller(
         }
     }, "localdex-control-send")
 
-    // The server pushes device messages (clipboard etc.) on this socket; they must be
-    // consumed or the server's writer eventually blocks. We have no use for them.
+    // The server pushes framed device messages on this socket. Parse clipboard frames
+    // instead of discarding arbitrary chunks, which also keeps framing synchronized.
     private val drainThread = Thread({
-        val buffer = ByteArray(4096)
+        val stream = DataInputStream(input)
         try {
-            while (running && input.read(buffer) != -1) {
-                // Discard.
+            while (running) {
+                when (val type = stream.readUnsignedByte()) {
+                    DEVICE_MSG_CLIPBOARD -> {
+                        val size = stream.readInt()
+                        if (size < 0 || size > MAX_CLIPBOARD_BYTES) {
+                            throw IOException("Invalid clipboard message size $size")
+                        }
+                        val data = ByteArray(size)
+                        stream.readFully(data)
+                        onClipboard(String(data, StandardCharsets.UTF_8))
+                    }
+                    DEVICE_MSG_ACK_CLIPBOARD -> stream.readLong()
+                    DEVICE_MSG_UHID_OUTPUT -> {
+                        stream.readUnsignedShort() // UHID id
+                        val size = stream.readUnsignedShort()
+                        val data = ByteArray(size)
+                        stream.readFully(data)
+                    }
+                    else -> throw IOException("Unknown device message type $type")
+                }
             }
         } catch (e: IOException) {
-            // Socket closed; done.
+            if (running) Log.w(TAG, "Control socket read failed", e)
         }
     }, "localdex-control-drain")
 
@@ -86,18 +115,70 @@ class Controller(
 
     /** Sends a full key press (down + up) to the mirrored display's focus. */
     fun sendKeyPress(keycode: Int) {
-        sendKey(KeyEvent.ACTION_DOWN, keycode)
-        sendKey(KeyEvent.ACTION_UP, keycode)
+        sendKeyEvent(KeyEvent.ACTION_DOWN, keycode, 0, 0)
+        sendKeyEvent(KeyEvent.ACTION_UP, keycode, 0, 0)
     }
 
-    private fun sendKey(action: Int, keycode: Int) {
+    fun sendKeyEvent(action: Int, keycode: Int, repeat: Int, metaState: Int) {
         val buffer = ByteBuffer.allocate(14)
         buffer.put(TYPE_INJECT_KEYCODE.toByte())
         buffer.put(action.toByte())
         buffer.putInt(keycode)
-        buffer.putInt(0) // repeat
-        buffer.putInt(0) // metaState
+        buffer.putInt(repeat)
+        buffer.putInt(metaState)
         queue.offer(buffer.array())
+    }
+
+    /** Injects UTF-8 text, splitting only at Unicode code-point boundaries. */
+    fun injectText(text: CharSequence) {
+        if (text.isEmpty()) return
+        var chunk = StringBuilder()
+        var index = 0
+        while (index < text.length) {
+            val codePoint = Character.codePointAt(text, index)
+            val candidate = StringBuilder(chunk).appendCodePoint(codePoint).toString()
+            if (candidate.toByteArray(StandardCharsets.UTF_8).size > MAX_INJECT_TEXT_BYTES &&
+                chunk.isNotEmpty()
+            ) {
+                sendTextChunk(chunk.toString())
+                chunk = StringBuilder()
+            }
+            chunk.appendCodePoint(codePoint)
+            index += Character.charCount(codePoint)
+        }
+        if (chunk.isNotEmpty()) sendTextChunk(chunk.toString())
+    }
+
+    private fun sendTextChunk(text: String) {
+        val data = text.toByteArray(StandardCharsets.UTF_8)
+        val buffer = ByteBuffer.allocate(5 + data.size)
+        buffer.put(TYPE_INJECT_TEXT.toByte())
+        buffer.putInt(data.size)
+        buffer.put(data)
+        queue.offer(buffer.array())
+    }
+
+    fun setClipboard(text: CharSequence, paste: Boolean) {
+        val data = truncateUtf8(text.toString(), MAX_CLIPBOARD_BYTES)
+        val buffer = ByteBuffer.allocate(14 + data.size)
+        buffer.put(TYPE_SET_CLIPBOARD.toByte())
+        buffer.putLong(-1L) // no acknowledgement required
+        buffer.put((if (paste) 1 else 0).toByte())
+        buffer.putInt(data.size)
+        buffer.put(data)
+        queue.offer(buffer.array())
+    }
+
+    private fun truncateUtf8(text: String, maxBytes: Int): ByteArray {
+        val all = text.toByteArray(StandardCharsets.UTF_8)
+        if (all.size <= maxBytes) return all
+        var end = text.length
+        while (end > 0) {
+            end = text.offsetByCodePoints(end, -1)
+            val data = text.substring(0, end).toByteArray(StandardCharsets.UTF_8)
+            if (data.size <= maxBytes) return data
+        }
+        return ByteArray(0)
     }
 
     private fun sendMouse(

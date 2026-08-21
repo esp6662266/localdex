@@ -7,7 +7,6 @@ import android.view.Surface
 import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
-import java.util.concurrent.CountDownLatch
 
 /**
  * Reads the scrcpy v4.1 video stream and decodes it onto a [Surface].
@@ -29,13 +28,14 @@ class VideoDecoder(
 
         private const val CODEC_ID_H264 = 0x68323634
         private const val FLAG_CONFIG = 1L shl 62
+        private const val FLAG_KEY_FRAME = 1L shl 61
+        private const val MAX_PENDING_GOP_BYTES = 32 * 1024 * 1024
 
         private const val PTS_MASK = (1L shl 61) - 1
     }
 
     @Volatile
     private var surface: Surface? = null
-    private val surfaceLatch = CountDownLatch(1)
 
     @Volatile
     private var renderEnabled = false
@@ -49,6 +49,11 @@ class VideoDecoder(
     private var videoWidth = 0
     private var videoHeight = 0
     private var needsReconfigure = false
+    private var latestCodecConfig: ByteArray? = null
+    private val pendingGop = ArrayDeque<EncodedFrame>()
+    private var pendingGopBytes = 0
+
+    private data class EncodedFrame(val data: ByteArray, val ptsUs: Long)
 
     private val readerThread = Thread({ runReader() }, "localdex-video")
 
@@ -58,23 +63,24 @@ class VideoDecoder(
 
     /** Must be called (once the viewer's surface exists) before decoding can begin. */
     fun setSurface(surface: Surface) {
-        this.surface = surface
-        val currentCodec = codec
-        if (currentCodec != null) {
-            // Viewer came back after being backgrounded: point the codec at the new surface.
-            try {
-                currentCodec.setOutputSurface(surface)
-            } catch (e: IllegalStateException) {
-                Log.w(TAG, "Could not switch output surface", e)
-            }
+        if (!surface.isValid) {
+            Log.i(TAG, "Ignoring an invalid viewer Surface")
+            return
         }
+        Log.i(TAG, "Viewer Surface attached")
+        this.surface = surface
         renderEnabled = true
-        surfaceLatch.countDown()
+        // Only the reader thread creates/releases codecs. Reconfiguration on its next
+        // packet avoids racing MediaCodec with Surface callbacks on the UI thread.
+        needsReconfigure = true
     }
 
     /** The viewer's surface is going away; keep decoding but stop rendering. */
     fun clearSurface() {
+        Log.i(TAG, "Viewer Surface detached; buffering from the next key frame")
         renderEnabled = false
+        surface = null
+        needsReconfigure = true
     }
 
     fun stop() {
@@ -124,58 +130,120 @@ class VideoDecoder(
 
                 val isConfig = (ptsAndFlags and FLAG_CONFIG) != 0L
                 if (isConfig) {
-                    // Config packets (SPS/PPS) open every capture session; this is the
-                    // safe moment to (re)create the codec.
-                    surfaceLatch.await()
-                    if (codec == null || needsReconfigure) {
-                        recreateCodec()
-                        needsReconfigure = false
+                    // Keep the most recent SPS/PPS. If the physical screen goes off,
+                    // the viewer Surface is destroyed but the network stream continues;
+                    // this cached config lets a newly created Surface resume decoding.
+                    latestCodecConfig = payload
+                    if (surface != null && (codec == null || needsReconfigure)) {
+                        if (recreateCodec()) needsReconfigure = false
                     }
-                    submit(payload, 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
-                } else if (codec != null) {
+                    if (codec != null) {
+                        submit(payload, 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                    }
+                } else {
+                    if (surface == null) {
+                        if (codec != null) releaseCodec()
+                        bufferWhileSurfaceIsUnavailable(payload, ptsAndFlags)
+                        continue
+                    }
+                    if (codec == null || needsReconfigure) {
+                        val config = latestCodecConfig ?: continue
+                        if (!recreateCodec()) continue
+                        needsReconfigure = false
+                        if (!submit(config, 0, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)) continue
+                        // Rebuild decoder references from the most recent key frame;
+                        // otherwise waking in the middle of a GOP can remain black.
+                        pendingGop.forEach { frame ->
+                            if (!submit(frame.data, frame.ptsUs, 0)) return@forEach
+                        }
+                        Log.i(TAG, "Replayed ${pendingGop.size} buffered video frames")
+                        pendingGop.clear()
+                        pendingGopBytes = 0
+                    }
                     submit(payload, ptsAndFlags and PTS_MASK, 0)
                 }
             }
         } catch (e: Exception) {
             if (running) {
                 Log.e(TAG, "Video stream ended", e)
-                onError("Video stream ended: ${e.message}")
+                onError("DeX 영상 연결이 종료됐습니다: ${e.message}")
             }
         } finally {
             releaseCodec()
         }
     }
 
-    private fun recreateCodec() {
-        releaseCodec()
-
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, videoWidth, videoHeight)
-        val newCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        newCodec.configure(format, surface, null, 0)
-        newCodec.start()
-        codec = newCodec
-
-        outputThread = Thread({ drainOutput(newCodec) }, "localdex-video-out").also { it.start() }
+    private fun bufferWhileSurfaceIsUnavailable(payload: ByteArray, ptsAndFlags: Long) {
+        if ((ptsAndFlags and FLAG_KEY_FRAME) != 0L) {
+            pendingGop.clear()
+            pendingGopBytes = 0
+        }
+        // Frames are useful only when the chain begins at a key frame.
+        if (pendingGop.isEmpty() && (ptsAndFlags and FLAG_KEY_FRAME) == 0L) return
+        if (pendingGopBytes + payload.size > MAX_PENDING_GOP_BYTES) {
+            pendingGop.clear()
+            pendingGopBytes = 0
+            return
+        }
+        pendingGop.addLast(EncodedFrame(payload, ptsAndFlags and PTS_MASK))
+        pendingGopBytes += payload.size
     }
 
-    private fun submit(data: ByteArray, ptsUs: Long, flags: Int) {
-        val currentCodec = codec ?: return
-        while (running) {
-            val index = currentCodec.dequeueInputBuffer(10_000)
-            if (index >= 0) {
-                val buffer = currentCodec.getInputBuffer(index) ?: continue
-                buffer.clear()
-                buffer.put(data)
-                currentCodec.queueInputBuffer(index, 0, data.size, ptsUs, flags)
-                return
+    private fun recreateCodec(): Boolean {
+        releaseCodec()
+        val outputSurface = surface ?: return false
+
+        return try {
+            val format = MediaFormat.createVideoFormat(
+                MediaFormat.MIMETYPE_VIDEO_AVC,
+                videoWidth,
+                videoHeight
+            )
+            val newCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            newCodec.configure(format, outputSurface, null, 0)
+            newCodec.start()
+            codec = newCodec
+
+            outputThread = Thread(
+                { drainOutput(newCodec) },
+                "localdex-video-out"
+            ).also { it.start() }
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not create decoder for the current Surface", e)
+            releaseCodec()
+            false
+        }
+    }
+
+    private fun submit(data: ByteArray, ptsUs: Long, flags: Int): Boolean {
+        val currentCodec = codec ?: return false
+        return try {
+            while (running && codec === currentCodec) {
+                val index = currentCodec.dequeueInputBuffer(10_000)
+                if (index >= 0) {
+                    val buffer = currentCodec.getInputBuffer(index) ?: continue
+                    buffer.clear()
+                    buffer.put(data)
+                    currentCodec.queueInputBuffer(index, 0, data.size, ptsUs, flags)
+                    return true
+                }
             }
+            false
+        } catch (e: IllegalStateException) {
+            // A Surface can disappear between the callback and this packet. Treat it as
+            // a temporary viewer loss, not a fatal DeX-session/network failure.
+            Log.i(TAG, "Decoder Surface changed; waiting for a new Surface")
+            if (codec === currentCodec) releaseCodec()
+            needsReconfigure = true
+            false
         }
     }
 
     private fun drainOutput(codec: MediaCodec) {
         val info = MediaCodec.BufferInfo()
         try {
-            while (running) {
+            while (running && this.codec === codec) {
                 val index = codec.dequeueOutputBuffer(info, 50_000)
                 if (index >= 0) {
                     // Render immediately: the source display is live, latency beats pacing.
@@ -198,7 +266,11 @@ class VideoDecoder(
             } catch (e: IllegalStateException) {
                 // Already stopped.
             }
-            oldCodec.release()
+            try {
+                oldCodec.release()
+            } catch (e: IllegalStateException) {
+                // Already released by the platform after its Surface disappeared.
+            }
         }
     }
 

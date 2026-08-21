@@ -5,6 +5,7 @@ import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.*
 import java.io.InputStream
+import kotlin.random.Random
 
 /**
  * ADB plumbing over the device's own wireless debugging, ported from anyapk.
@@ -24,7 +25,7 @@ object Adb {
     private const val PAIRING_TIMEOUT_MS = 20_000L
 
     private const val RETRY_HINT =
-        "Tap \"Pair device with pairing code\" again for a fresh code, then reply with the new one."
+        "'페어링 코드로 기기 페어링'을 다시 눌러 새 코드를 받은 뒤 입력하세요."
 
     /** Printed by the remote shell once a pushed file is fully written. */
     private const val PUSH_MARKER = "LOCALDEX_PUSH_DONE"
@@ -97,12 +98,12 @@ object Adb {
         val code = pairingCode.trim()
         if (!PAIRING_CODE_PATTERN.matches(code)) {
             return Result.failure(
-                Exception("That is not a pairing code. Enter the 6 digits shown in the \"Pair device with pairing code\" dialog.")
+                Exception("페어링 코드가 아닙니다. 휴대폰에 표시된 6자리 숫자를 입력하세요.")
             )
         }
         if (pairingPort !in 1..65535) {
             return Result.failure(
-                Exception("No pairing port found yet. Tap \"Pair device with pairing code\" in Wireless debugging, then try again.")
+                Exception("페어링 포트를 아직 찾지 못했습니다. 무선 디버깅에서 '페어링 코드로 기기 페어링'을 누르세요.")
             )
         }
 
@@ -118,15 +119,15 @@ object Adb {
         } catch (e: Exception) {
             e.printStackTrace()
             attempt.cancel()
-            return Result.failure(Exception("Pairing failed. $RETRY_HINT", e))
+            return Result.failure(Exception("페어링에 실패했습니다. $RETRY_HINT", e))
         }
 
         return when (paired) {
             true -> Result.success(true)
-            false -> Result.failure(Exception("The device rejected that code. $RETRY_HINT"))
+            false -> Result.failure(Exception("휴대폰이 해당 코드를 거부했습니다. $RETRY_HINT"))
             null -> {
                 attempt.cancel()
-                Result.failure(Exception("Pairing timed out. $RETRY_HINT"))
+                Result.failure(Exception("페어링 시간이 초과됐습니다. $RETRY_HINT"))
             }
         }
     }
@@ -155,7 +156,7 @@ object Adb {
             try {
                 val manager = AdbConnectionManager.getInstance(context)
                 if (!manager.autoConnect(context, 10000)) {
-                    return@withContext Result.failure(Exception("Could not connect to ADB."))
+                    return@withContext Result.failure(Exception("ADB에 연결하지 못했습니다."))
                 }
                 Result.success(runShell(manager, command))
             } catch (e: Exception) {
@@ -174,17 +175,27 @@ object Adb {
         command: String,
         timeoutMs: Long = SHELL_READ_TIMEOUT_MS
     ): String = withContext(Dispatchers.IO) {
-        manager.openStream("exec:$command").use { stream ->
-            readAll(stream, timeoutMs)
+        // Some Android ADB implementations leave an exec stream open after the shell
+        // process has finished. Append a per-call marker so successful commands return
+        // immediately instead of paying the full five-second read timeout.
+        val marker = "LOCALDEX_SHELL_DONE_${Random.nextInt().toUInt().toString(16)}"
+        val markedCommand = "$command; _localdex_status=\$?; " +
+            "printf '\\n$marker:%s\\n' \"\$_localdex_status\""
+        manager.openStream("exec:$markedCommand").use { stream ->
+            readUntilShellMarker(stream, marker, timeoutMs)
         }
     }
 
-    private suspend fun readAll(stream: AdbStream, timeoutMs: Long): String {
+    private suspend fun readUntilShellMarker(
+        stream: AdbStream,
+        marker: String,
+        timeoutMs: Long
+    ): String {
         val output = StringBuilder()
         val input = stream.openInputStream()
         val buffer = ByteArray(4096)
 
-        withTimeoutOrNull(timeoutMs) {
+        val completed = withTimeoutOrNull(timeoutMs) {
             runInterruptible {
                 while (true) {
                     val read = try {
@@ -194,11 +205,27 @@ object Adb {
                     }
                     if (read <= 0) break
                     output.append(String(buffer, 0, read))
+                    val markerIndex = output.indexOf(marker)
+                    if (markerIndex >= 0) {
+                        val statusStart = markerIndex + marker.length + 1
+                        val statusEnd = output.indexOf("\n", statusStart)
+                        if (statusEnd < 0) continue
+                        val statusText = output.substring(statusStart, statusEnd).trim()
+                        val commandOutput = output.substring(0, markerIndex).trim()
+                        val status = statusText.toIntOrNull()
+                            ?: throw java.io.IOException("Invalid ADB shell completion status")
+                        if (status != 0) {
+                            throw java.io.IOException(
+                                "Shell command failed ($status): ${commandOutput.takeLast(500)}"
+                            )
+                        }
+                        return@runInterruptible commandOutput
+                    }
                 }
+                throw java.io.IOException("ADB shell stream ended before its completion marker")
             }
         }
-
-        return output.toString().trim()
+        return completed ?: throw java.io.IOException("ADB shell command timed out")
     }
 
     /**
@@ -226,10 +253,42 @@ object Adb {
                 }
                 output.flush()
 
-                val response = readAll(stream, 30_000L)
-                if (!response.contains(PUSH_MARKER)) {
+                // The ADB stream may remain open after the shell prints its marker.
+                // Stop reading as soon as confirmation arrives instead of waiting for
+                // the old 30-second timeout on every LocalDex launch.
+                val confirmed = readUntilMarker(stream, PUSH_MARKER, 30_000L)
+                if (!confirmed) {
+                    val response = "완료 표시를 받지 못함"
                     throw java.io.IOException("Push to $remotePath was not confirmed: $response")
                 }
             }
+    }
+
+    /** Returns as soon as [marker] appears, even if the ADB stream does not close. */
+    private suspend fun readUntilMarker(
+        stream: AdbStream,
+        marker: String,
+        timeoutMs: Long
+    ): Boolean {
+        val input = stream.openInputStream()
+        return withTimeoutOrNull(timeoutMs) {
+            runInterruptible {
+                val output = StringBuilder()
+                val buffer = ByteArray(1024)
+                var found = false
+                while (!found) {
+                    val read = try {
+                        input.read(buffer)
+                    } catch (e: java.io.IOException) {
+                        -1
+                    }
+                    if (read <= 0) break
+                    output.append(String(buffer, 0, read))
+                    found = output.contains(marker)
+                    if (output.length > 4096) output.delete(0, output.length - 4096)
+                }
+                found
+            }
+        } ?: false
     }
 }
