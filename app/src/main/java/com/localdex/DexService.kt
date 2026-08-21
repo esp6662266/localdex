@@ -7,6 +7,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -36,7 +38,7 @@ class DexService : Service() {
             }
             else -> {
                 createNotificationChannel()
-                startForeground(NOTIFICATION_ID, buildNotification())
+                startAsForeground(buildNotification())
 
                 // The session is created in [Companion.start] (synchronously, in the
                 // caller) so the viewer can never race an async service start.
@@ -67,6 +69,19 @@ class DexService : Service() {
         stopSelf()
     }
 
+    private fun startAsForeground(notification: Notification) {
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+        )
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         // The service dying must never leave a session (and the overlay display) behind.
@@ -92,24 +107,24 @@ class DexService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle(
-                if (displayId >= 0) "LocalDex is running (display $displayId)"
-                else "LocalDex is running"
+                if (displayId >= 0) "LocalDex DeX 실행 중 (화면 $displayId)"
+                else "LocalDex DeX 시작 중"
             )
-            .setContentText("Tap to open the viewer")
+            .setContentText("눌러서 DeX 화면 열기")
             .setContentIntent(openIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "종료", stopIntent)
             .build()
     }
 
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "DeX session",
+            "DeX 세션",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Shown while a DeX session is running"
+            description = "LocalDex DeX 세션이 실행 중일 때 표시"
             setShowBadge(false)
         }
         getSystemService(NotificationManager::class.java).createNotificationChannel(channel)

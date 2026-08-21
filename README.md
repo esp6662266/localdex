@@ -14,7 +14,7 @@ LocalDex creates a hidden second display on your phone, lets Samsung run the DeX
 
 ## Setup
 
-1. Install the APK (`app/build/outputs/apk/debug/app-debug.apk`).
+1. Install the APK (`app/build/outputs/apk/release/app-release.apk`).
 2. Enable **Developer options** (Settings → About phone → Software information →
    tap *Build number* 7 times).
 3. Open LocalDex and follow the checklist:
@@ -22,13 +22,23 @@ LocalDex creates a hidden second display on your phone, lets Samsung run the DeX
    - Tap **Start Pairing** — LocalDex opens Developer options; go to
      **Wireless debugging → Pair device with pairing code**, then type the
      6-digit code into the LocalDex notification's reply field.
-4. Back in LocalDex: pick a display spec and tap **Start DeX**.
+4. Back in LocalDex, leave **Automatically fit rotation and fold state** enabled
+   and tap **Start DeX**. Turn it off only when you want a fixed display size.
 
-Pairing is one-time. After the first successful connection LocalDex grants itself `WRITE_SECURE_SETTINGS` (over its own ADB shell) so it can switch wireless debugging back on automatically after a reboot or network change.
+Pairing is one-time. This local safety build does not request `WRITE_SECURE_SETTINGS`; after a reboot or network change, turn Wireless debugging back on manually if Android disabled it.
+
+Version 0.2.0 targets Android 16 (API 36), uses typed foreground services, and
+requests notification permission in context. All user-facing app and notification
+text is Korean.
 
 ## Usage
 
-- **Display spec** is `WIDTHxHEIGHT/DPI` (default `1920x1440/240`). Lower DPI = more desktop room; higher DPI = bigger UI.
+- **Automatic fit** is enabled by default. The live DeX display follows the active
+  phone screen through rotation and fold/unfold changes without ending the session.
+- LocalDex does not force the phone screen to stay awake. The phone's normal display
+  timeout and charging policy remain authoritative.
+- In manual mode, **Display spec** is `WIDTHxHEIGHT/DPI`. Lower DPI = more desktop
+  room; higher DPI = bigger UI.
 - **Input is a virtual mouse**: one finger = click and drag (drag window handles to move windows), two fingers = scroll wheel. **Back** (gesture or key) is forwarded to DeX.
 - The translucent **✕ button** stops the session (with confirmation). **Tap-and-hold to drag it** anywhere — it starts in the top-right corner.
 - Leave the viewer with Home; the session keeps running. Return (or stop) via the **LocalDex notification** — the notification's *Stop* action always ends the session, even if the viewer is gone.
@@ -56,20 +66,15 @@ The interesting parts — the on-device ADB connection, the bundled scrcpy serve
 ## Building
 
 ```sh
-JAVA_HOME=$(/usr/libexec/java_home -v 17) ./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+JAVA_HOME=$(/usr/libexec/java_home -v 17) ./gradlew assembleRelease lintRelease
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-If the install is blocked with `INSTALL_FAILED_VERIFICATION_FAILURE`:
-
-```sh
-adb shell settings put global verifier_verify_adb_installs 0
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell settings put global verifier_verify_adb_installs 1
-```
+If Android or Play Protect asks for confirmation, approve this specific install on
+the phone. Do not disable the system package verifier globally.
 
 ## Notes & limitations
 
-- Wireless debugging turns itself off on reboot; LocalDex re-enables it automatically once it holds `WRITE_SECURE_SETTINGS` (see Setup), otherwise flip it on manually in Developer options.
+- Wireless debugging may turn itself off on reboot; this local safety build never re-enables it automatically, so turn it on manually in Developer options.
 - Audio stays on the phone (not routed through the session).
 - One session at a time.

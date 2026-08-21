@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -65,7 +66,7 @@ class PairingInputService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
+        startAsForeground(buildNotification())
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -73,7 +74,7 @@ class PairingInputService : Service() {
 
         // Re-asserted on every start so a delivery via startForegroundService always
         // satisfies the five-second startForeground contract, whichever path got here.
-        startForeground(NOTIFICATION_ID, buildNotification())
+        startAsForeground(buildNotification())
         startDiscovery()
 
         if (intent?.action == ACTION_SUBMIT_CODE) {
@@ -133,21 +134,21 @@ class PairingInputService : Service() {
                 .onSuccess {
                     Prefs.setHasPairedBefore(this@PairingInputService)
                     showResultNotification(
-                        title = "Pairing successful",
-                        text = "Tap to return to LocalDex",
+                        title = "페어링 완료",
+                        text = "눌러서 LocalDex로 돌아가기",
                         icon = android.R.drawable.ic_dialog_info,
                         tappable = true
                     )
                     Toast.makeText(
                         this@PairingInputService,
-                        "Pairing successful!",
+                        "페어링이 완료됐습니다!",
                         Toast.LENGTH_LONG
                     ).show()
                     returnToApp()
                     stopSelf()
                 }
                 .onFailure { error ->
-                    val message = error.message ?: "Pairing failed."
+                    val message = error.message ?: "페어링에 실패했습니다."
                     Log.w(TAG, "Pairing failed: $message", error)
 
                     // Stay up so the user can retry with a fresh code — but back under
@@ -189,20 +190,33 @@ class PairingInputService : Service() {
         notificationManager.notify(NOTIFICATION_ID, buildNotification())
     }
 
+    private fun startAsForeground(notification: Notification) {
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification,
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            } else {
+                0
+            }
+        )
+    }
+
     private fun buildNotification(): Notification {
         val title = when (state) {
-            State.WAITING_FOR_PORT -> "Waiting for the pairing dialog"
-            State.READY -> "Enter pairing code"
-            State.PAIRING -> "Pairing…"
-            State.FAILED -> "Pairing failed"
+            State.WAITING_FOR_PORT -> "페어링 창 기다리는 중"
+            State.READY -> "페어링 코드 입력"
+            State.PAIRING -> "페어링 중…"
+            State.FAILED -> "페어링 실패"
         }
 
         val summary = when (state) {
             State.WAITING_FOR_PORT ->
-                "Open Wireless debugging and tap \"Pair device with pairing code\"."
-            State.READY -> "Tap Reply and enter the 6-digit code."
-            State.PAIRING -> "Talking to the device."
-            State.FAILED -> failureMessage ?: "Something went wrong."
+                "무선 디버깅을 열고 '페어링 코드로 기기 페어링'을 누르세요."
+            State.READY -> "'코드 입력'을 눌러 6자리 코드를 입력하세요."
+            State.PAIRING -> "휴대폰과 연결 중입니다."
+            State.FAILED -> failureMessage ?: "알 수 없는 문제가 발생했습니다."
         }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
@@ -224,13 +238,13 @@ class PairingInputService : Service() {
             .setOngoing(state == State.PAIRING)
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
-                "Cancel",
+                "취소",
                 cancelPendingIntent()
             )
 
         if (state == State.READY || state == State.FAILED) {
             val remoteInput = RemoteInput.Builder(KEY_PAIRING_INPUT)
-                .setLabel("6-digit code")
+                .setLabel("6자리 코드")
                 .build()
 
             // The port has to ride along in the intent: the service can be killed
@@ -250,7 +264,7 @@ class PairingInputService : Service() {
             builder.addAction(
                 NotificationCompat.Action.Builder(
                     android.R.drawable.ic_input_add,
-                    if (state == State.FAILED) "Retry" else "Reply",
+                    if (state == State.FAILED) "다시 시도" else "코드 입력",
                     replyPendingIntent
                 )
                     .addRemoteInput(remoteInput)
@@ -319,10 +333,10 @@ class PairingInputService : Service() {
 
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Device pairing",
+            "기기 페어링",
             NotificationManager.IMPORTANCE_DEFAULT
         ).apply {
-            description = "Enter the wireless debugging pairing code"
+            description = "무선 디버깅 페어링 코드 입력"
             setShowBadge(false)
         }
         notificationManager.createNotificationChannel(channel)

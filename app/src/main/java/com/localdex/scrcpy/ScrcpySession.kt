@@ -1,14 +1,19 @@
 package com.localdex.scrcpy
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.localdex.Adb
+import com.localdex.Prefs
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
@@ -37,7 +42,6 @@ class ScrcpySession(
         private const val TAG = "ScrcpySession"
 
         private const val SERVER_ASSET = "scrcpy-server"
-        private const val SERVER_REMOTE_PATH = "/data/local/tmp/localdex-scrcpy-server.jar"
         private const val SERVER_VERSION = "4.1"
 
         private const val CONNECT_RETRIES = 40
@@ -48,7 +52,7 @@ class ScrcpySession(
         var current: ScrcpySession? = null
     }
 
-    private val _state = MutableStateFlow<State>(State.Starting("Connecting…"))
+    private val _state = MutableStateFlow<State>(State.Starting("ADB 연결 중…"))
     val state: StateFlow<State> = _state
 
     // Survives cancellation of callers: stop() must always run to completion so
@@ -56,11 +60,13 @@ class ScrcpySession(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val stopped = AtomicBoolean(false)
+    private val resizeMutex = Mutex()
 
     private var manager: AbsAdbConnectionManager? = null
     private var shellStream: AdbStream? = null
     private var videoStream: AdbStream? = null
     private var controlStream: AdbStream? = null
+    private var previousFreeformSupport: String? = null
 
     var videoDecoder: VideoDecoder? = null
         private set
@@ -97,23 +103,57 @@ class ScrcpySession(
     }
 
     private suspend fun runSession() {
+        val startedAt = SystemClock.elapsedRealtime()
         val manager = Adb.createManager(context)
         this.manager = manager
 
         if (!manager.autoConnect(context, 10_000)) {
-            throw IOException("Could not connect to ADB. Is wireless debugging on and paired?")
+            throw IOException("ADB에 연결하지 못했습니다. 무선 디버깅이 켜져 있고 페어링됐는지 확인하세요.")
         }
+        Log.i(TAG, "ADB connected in ${SystemClock.elapsedRealtime() - startedAt} ms")
 
-        setStarting("Preparing display…")
+        setStarting("DeX 화면 준비 중…")
         // Read into memory (~700 KB): AssetFileDescriptor can't report the size of a
         // compressed asset, and pushFile needs the exact byte count for `head -c`.
         val serverBytes = context.assets.open(SERVER_ASSET).use { it.readBytes() }
-        Adb.pushFile(manager, serverBytes.inputStream(), serverBytes.size.toLong(), SERVER_REMOTE_PATH)
+        val serverHash = MessageDigest.getInstance("SHA-256")
+            .digest(serverBytes)
+            .joinToString("") { "%02x".format(it) }
+        val serverRemotePath = "/data/local/tmp/localdex-scrcpy-${serverHash.take(16)}.jar"
+        val cached = Adb.runShell(
+            manager,
+            "if [ -f $serverRemotePath ]; then echo LOCALDEX_CACHE_HIT; fi"
+        ).contains("LOCALDEX_CACHE_HIT")
+        if (cached) {
+            Log.i(TAG, "Using cached scrcpy server: $serverRemotePath")
+        } else {
+            setStarting("DeX 서버 파일 준비 중…")
+            Adb.pushFile(
+                manager,
+                serverBytes.inputStream(),
+                serverBytes.size.toLong(),
+                serverRemotePath
+            )
+            Log.i(TAG, "Cached scrcpy server: $serverRemotePath")
+        }
+
+        // Recover a value left behind if Android killed the previous app process before
+        // stop() could run. This prevents LocalDex from permanently changing a global
+        // developer option after an update, crash, or force-stop.
+        Prefs.getPendingFreeformRestore(context)?.let { pendingValue ->
+            restoreFreeformSetting(manager, pendingValue)
+            Prefs.clearPendingFreeformRestore(context)
+            Log.i(TAG, "Recovered stale freeform setting: $pendingValue")
+        }
 
         // "Enable freeform windows" (a standard developer option). Without it, apps on
         // the DeX display open full screen with no window controls. Takes effect for
         // newly started apps; some builds want a reboot.
         try {
+            previousFreeformSupport = Adb.runShell(
+                manager, "settings get global enable_freeform_support"
+            ).trim()
+            Prefs.setPendingFreeformRestore(context, previousFreeformSupport ?: "null")
             Adb.runShell(manager, "settings put global enable_freeform_support 1")
         } catch (e: Exception) {
             Log.w(TAG, "Could not enable freeform windows", e)
@@ -121,9 +161,9 @@ class ScrcpySession(
 
         val scid = Random.nextInt(1, Int.MAX_VALUE)
         val scidHex = String.format("%08x", scid)
-        val command = "CLASSPATH=$SERVER_REMOTE_PATH app_process / com.genymobile.scrcpy.Server " +
+        val command = "CLASSPATH=$serverRemotePath app_process / com.genymobile.scrcpy.Server " +
             "$SERVER_VERSION scid=$scidHex log_level=info " +
-            "video=true audio=false control=true video_codec=h264 " +
+            "video=true audio=false control=true video_codec=h264 cleanup=false " +
             "tunnel_forward=true send_device_meta=false send_dummy_byte=false " +
             "new_display=$displaySpec"
 
@@ -132,7 +172,7 @@ class ScrcpySession(
         checkNotStopped(shell)
         startServerLogReader(shell)
 
-        setStarting("Waiting for display…")
+        setStarting("DeX 화면 열기 중…")
         val socketName = "localabstract:scrcpy_$scidHex"
         val video = connectWithRetry(manager, socketName)
         videoStream = video
@@ -157,7 +197,7 @@ class ScrcpySession(
         controller = ctrl
         ctrl.start()
 
-        setStarting("Waiting for display…")
+        setStarting("DeX 화면 열기 중…")
     }
 
     /**
@@ -171,7 +211,7 @@ class ScrcpySession(
             } catch (e: Exception) {
                 // Best effort.
             }
-            throw CancellationException("Session stopped during startup")
+            throw CancellationException("시작 중 DeX 세션이 종료됐습니다.")
         }
     }
 
@@ -199,7 +239,7 @@ class ScrcpySession(
             delay(CONNECT_RETRY_DELAY_MS)
         }
         throw IOException(
-            "The display did not start. Server said:\n${serverLogTail()}",
+            "DeX 화면이 시작되지 않았습니다. 서버 로그:\n${serverLogTail()}",
             lastError
         )
     }
@@ -255,11 +295,45 @@ class ScrcpySession(
     }
 
     private fun serverLogTail(): String = synchronized(serverLog) {
-        serverLog.toString().trim().takeLast(500).ifEmpty { "(no output)" }
+        serverLog.toString().trim().takeLast(500).ifEmpty { "(출력 없음)" }
     }
 
     private fun errorForUser(e: Exception): String {
         return e.message ?: e.javaClass.simpleName
+    }
+
+    /**
+     * Fits the live virtual display without restarting scrcpy. Samsung's secondary
+     * launcher must keep a landscape base size; portrait is produced by rotating that
+     * display, not by creating a portrait desktop (which renders black on One UI 8.5).
+     * scrcpy emits a new video-session packet and [VideoDecoder] reconfigures itself.
+     */
+    suspend fun fitDisplayToPhone(width: Int, height: Int): Result<Unit> = runCatching {
+        val evenWidth = (width - width % 2).coerceIn(320, 4096)
+        val evenHeight = (height - height % 2).coerceIn(320, 4096)
+        val landscapeWidth = maxOf(evenWidth, evenHeight)
+        val landscapeHeight = minOf(evenWidth, evenHeight)
+        val rotation = if (evenHeight > evenWidth) 1 else 0
+
+        resizeMutex.withLock {
+            if (stopped.get()) throw IOException("DeX 세션이 종료됐습니다.")
+            if (videoWidth == evenWidth && videoHeight == evenHeight) return@withLock
+
+            val id = displayId
+            if (id < 0) throw IOException("가상 화면이 아직 준비되지 않았습니다.")
+            val adb = manager ?: throw IOException("ADB가 연결되지 않았습니다.")
+
+            Adb.runShell(
+                adb,
+                "wm size ${landscapeWidth}x${landscapeHeight} -d $id && " +
+                    "wm user-rotation -d $id lock $rotation"
+            )
+            Log.i(
+                TAG,
+                "Requested display fit: base=${landscapeWidth}x$landscapeHeight " +
+                    "rotation=$rotation target=${evenWidth}x$evenHeight (id=$id)"
+            )
+        }
     }
 
     /** Idempotent; safe from any thread. Tears everything down, then reports [error]. */
@@ -279,6 +353,15 @@ class ScrcpySession(
             }
 
             try {
+                manager?.let { adb ->
+                    restoreFreeformSetting(adb, previousFreeformSupport)
+                    Prefs.clearPendingFreeformRestore(context)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not restore freeform setting", e)
+            }
+
+            try {
                 manager?.close()
             } catch (e: Exception) {
                 // Best effort.
@@ -287,6 +370,19 @@ class ScrcpySession(
             _state.value = State.Stopped(error)
             if (current === this@ScrcpySession) current = null
             scope.cancel()
+        }
+    }
+
+    private suspend fun restoreFreeformSetting(
+        adb: AbsAdbConnectionManager,
+        previousValue: String?
+    ) {
+        when (previousValue) {
+            "0", "1" -> Adb.runShell(
+                adb,
+                "settings put global enable_freeform_support $previousValue"
+            )
+            else -> Adb.runShell(adb, "settings delete global enable_freeform_support")
         }
     }
 }

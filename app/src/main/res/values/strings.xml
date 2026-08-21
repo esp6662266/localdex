@@ -1,4 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">LocalDex</string>
+    <string name="status_checking">연결 상태 확인 중…</string>
+    <string name="status_starting">DeX 준비 중…</string>
+    <string name="display_spec_label">화면 설정 (WIDTHxHEIGHT/DPI)</string>
+    <string name="auto_fit_display">회전·접기·펼침에 화면 자동 맞춤</string>
+    <string name="start_dex">DeX 시작</string>
+    <string name="open_viewer">DeX 화면 열기</string>
+    <string name="stop_dex">DeX 종료</string>
+    <string name="refresh_status">상태 새로고침</string>
+    <string name="open_settings">설정 열기</string>
+    <string name="allow_notifications">알림 허용</string>
+    <string name="start_pairing">페어링 시작</string>
+    <string name="ok">확인</string>
+    <string name="cancel">취소</string>
+    <string name="retry">다시 시도</string>
+    <string name="reply">코드 입력</string>
 </resources>

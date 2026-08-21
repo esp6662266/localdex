@@ -5,33 +5,28 @@ plugins {
 
 android {
     namespace = "com.localdex"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.localdex"
         // Android 11 - Required for Wireless Debugging
         minSdk = 30
-        // Same reasoning as anyapk: sideloaded app, staying at 30 keeps the pairing
-        // and DeX foreground services off the API 34 typed-FGS rules.
-        targetSdk = 30
-        versionCode = 1
-        versionName = "0.1.0"
-
-        resourceConfigurations += listOf("en")
+        targetSdk = 36
+        versionCode = 2
+        versionName = "0.2.0"
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            // Personal sideload build: reuse the existing local debug certificate so
+            // installing the non-debuggable APK preserves pairing and app data.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
-    }
-
-    lint {
-        disable += "ExpiredTargetSdkVersion"
     }
 
     compileOptions {
@@ -52,11 +47,11 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
 
     // LibADB Android — app-to-own-device ADB over wireless debugging
-    implementation("com.github.MuntashirAkon:libadb-android:3.1.0")
+    implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
 
     // Custom Conscrypt. Required for pairing: PairingConnectionCtx derives the SPAKE2
     // secret from the TLS exporter, and only this Conscrypt exposes it to apps.
-    implementation("org.conscrypt:conscrypt-android:2.5.3")
+    implementation("org.conscrypt:conscrypt-android:2.6.0")
 
     // For ADB key/certificate generation
     implementation("com.github.MuntashirAkon:sun-security-android:1.1")
