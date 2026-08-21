@@ -105,13 +105,18 @@ the protocol is implemented in `app/src/main/java/com/localdex/scrcpy/`:
 
 - **Server start** (over an ADB `shell:` stream):
   `CLASSPATH=… app_process / com.genymobile.scrcpy.Server 4.1 scid=<8hex>
-  log_level=info video=true audio=true audio_codec=raw control=true video_codec=h264
+  log_level=info video=true audio=false control=true video_codec=h264
   tunnel_forward=true send_device_meta=false send_dummy_byte=false cleanup=false
   new_display=<spec>`. The version argument must exactly match the bundled
   server. With `tunnel_forward=true` the server listens on the abstract socket
   `scrcpy_<scid>`; the app opens two ADB streams to
   `localabstract:scrcpy_<scid>` (video, then control) — the same mechanism
   `adb forward` uses.
+- **Audio ownership**: LocalDex deliberately starts the server with
+  `audio=false`. Capturing the output from an on-device viewer can mute the
+  phone's direct playback or feed delayed audio back into another mirror.
+  Audio therefore stays on Android's normal output path; a Mac mirror that
+  also needs sound should use scrcpy playback duplication.
 - **Video stream framing** (v4.1): a 4-byte codec id (`"h264"`), then packets
   with 12-byte headers. If the first byte's MSB is set it's a *session packet*
   (4B flags, 4B width, 4B height — sent at capture start/rotation); otherwise

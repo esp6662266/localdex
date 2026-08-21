@@ -71,7 +71,6 @@ class ScrcpySession(
     private var shellStream: AdbStream? = null
     private var videoStream: AdbStream? = null
     private var controlStream: AdbStream? = null
-    private var audioStream: AdbStream? = null
     private var previousFreeformSupport: String? = null
     private var previousScreenTimeout: String? = null
     private var previousShowImeWithHardKeyboard: String? = null
@@ -79,8 +78,6 @@ class ScrcpySession(
     var videoDecoder: VideoDecoder? = null
         private set
     var controller: Controller? = null
-        private set
-    var audioPlayer: AudioPlayer? = null
         private set
 
     @Volatile
@@ -212,7 +209,7 @@ class ScrcpySession(
         val scidHex = String.format("%08x", scid)
         val command = "CLASSPATH=$serverRemotePath app_process / com.genymobile.scrcpy.Server " +
             "$SERVER_VERSION scid=$scidHex log_level=info " +
-            "video=true audio=true audio_codec=raw control=true video_codec=h264 cleanup=false " +
+            "video=true audio=false control=true video_codec=h264 cleanup=false " +
             "tunnel_forward=true send_device_meta=false send_dummy_byte=false " +
             "new_display=$displaySpec"
 
@@ -226,9 +223,6 @@ class ScrcpySession(
         val video = connectWithRetry(manager, socketName)
         videoStream = video
         checkNotStopped(video)
-        val audio = connectWithRetry(manager, socketName, retries = 8)
-        audioStream = audio
-        checkNotStopped(audio)
         val control = connectWithRetry(manager, socketName, retries = 8)
         controlStream = control
         checkNotStopped(control)
@@ -244,13 +238,6 @@ class ScrcpySession(
         )
         videoDecoder = decoder
         decoder.start()
-
-        val player = AudioPlayer(
-            input = audio.openInputStream(),
-            onUnavailable = { reason -> Log.w(TAG, "Audio unavailable: $reason") },
-        )
-        audioPlayer = player
-        player.start()
 
         val ctrl = Controller(
             control.openOutputStream(),
@@ -414,10 +401,9 @@ class ScrcpySession(
 
         scope.launch {
             videoDecoder?.stop()
-            audioPlayer?.stop()
             controller?.stop()
 
-            listOf(videoStream, audioStream, controlStream, shellStream).forEach { stream ->
+            listOf(videoStream, controlStream, shellStream).forEach { stream ->
                 try {
                     stream?.close()
                 } catch (e: Exception) {
