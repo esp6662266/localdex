@@ -1,5 +1,13 @@
 # LocalDex
 
+## v0.3.0
+
+- DeX 실행 중 화면 꺼짐 시간을 10분으로 임시 적용하고 종료 시 원래 값 복원
+- raw 48 kHz 스테레오 오디오 재생
+- 물리 키보드, 한글 조합 화면 키보드, 클립보드 붙여넣기 지원
+- ADB shell 완료 마커로 시작 시 불필요한 5초 대기 제거
+- 가상 화면 준비 전 자동 맞춤 오류 알림 방지
+
 Run Samsung DeX **entirely on your phone** — no dock, no cable, no computer, no root.
 
 ![The DeX desktop running on-device with several app windows open](docs/images/dex-on-device.jpg)

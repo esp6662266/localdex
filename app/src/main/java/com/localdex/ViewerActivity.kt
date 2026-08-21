@@ -2,6 +2,7 @@ package com.localdex
 
 import android.annotation.SuppressLint
 import android.content.BroadcastReceiver
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -11,6 +12,8 @@ import android.view.KeyEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
+import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.ImageButton
 import android.widget.TextView
@@ -45,6 +48,9 @@ class ViewerActivity : AppCompatActivity() {
     private lateinit var surfaceView: SurfaceView
     private lateinit var statusText: TextView
     private lateinit var closeButton: ImageButton
+    private lateinit var keyboardButton: ImageButton
+    private lateinit var pasteButton: ImageButton
+    private lateinit var dexInput: DexInputEditText
 
     private var surfaceReady = false
     private var surfaceGivenToDecoder = false
@@ -86,6 +92,11 @@ class ViewerActivity : AppCompatActivity() {
         surfaceView = findViewById(R.id.surfaceView)
         statusText = findViewById(R.id.viewerStatus)
         closeButton = findViewById(R.id.closeButton)
+        keyboardButton = findViewById(R.id.keyboardButton)
+        pasteButton = findViewById(R.id.pasteButton)
+        dexInput = findViewById(R.id.dexInput)
+
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
 
         ContextCompat.registerReceiver(
             this,
@@ -125,6 +136,7 @@ class ViewerActivity : AppCompatActivity() {
         }
 
         makeCloseButtonDraggable()
+        configureKeyboardAndClipboard()
 
         // Fold/unfold and rotation change the container size without recreating the
         // activity (configChanges); keep the surface at the video's aspect ratio.
@@ -204,6 +216,10 @@ class ViewerActivity : AppCompatActivity() {
         val targetWidth = containerWidth - containerWidth % 2
         val targetHeight = containerHeight - containerHeight % 2
         val activeSession = session ?: return
+        // Video metadata may arrive a fraction of a second before the server log
+        // exposes the virtual display id. The updated Running state will call us again;
+        // waiting here prevents a false "display not ready" error toast at startup.
+        if (activeSession.displayId < 0 || activeSession.videoWidth <= 0) return
         if (activeSession.videoWidth == targetWidth && activeSession.videoHeight == targetHeight) {
             return
         }
@@ -310,14 +326,69 @@ class ViewerActivity : AppCompatActivity() {
             .show()
     }
 
-    // Forward Back (hardware key and gesture alike) to DeX instead of leaving the
-    // viewer; leaving is done via the ✕ button, Home, or the notification.
-    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            session?.controller?.sendKeyPress(KeyEvent.KEYCODE_BACK)
+    @Suppress("DEPRECATION")
+    private fun configureKeyboardAndClipboard() {
+        dexInput.onCommittedText = { text -> session?.controller?.injectText(text) }
+        dexInput.onRemoteKey = { action, keyCode, repeat, metaState ->
+            session?.controller?.sendKeyEvent(action, keyCode, repeat, metaState)
+        }
+
+        keyboardButton.setOnClickListener {
+            val inputMethod = getSystemService(InputMethodManager::class.java)
+            if (dexInput.hasFocus()) {
+                inputMethod.hideSoftInputFromWindow(dexInput.windowToken, 0)
+                dexInput.clearFocus()
+                keyboardButton.alpha = 0.5f
+            } else {
+                dexInput.requestFocus()
+                // Wait until WindowManager has acknowledged the new editor focus.
+                // SHOW_FORCED is intentional: Fold devices often report a hardware
+                // keyboard while mirrored, which otherwise suppresses the soft IME.
+                dexInput.postDelayed({
+                    inputMethod.showSoftInput(dexInput, InputMethodManager.SHOW_FORCED)
+                    WindowInsetsControllerCompat(window, dexInput)
+                        .show(WindowInsetsCompat.Type.ime())
+                }, 150)
+                keyboardButton.alpha = 0.9f
+            }
+        }
+
+        pasteButton.setOnClickListener {
+            val clipboard = getSystemService(ClipboardManager::class.java)
+            val text = clipboard.primaryClip
+                ?.takeIf { it.itemCount > 0 }
+                ?.getItemAt(0)?.coerceToText(this)?.toString()
+            if (text.isNullOrEmpty()) {
+                Toast.makeText(this, "클립보드에 붙여넣을 텍스트가 없습니다.", Toast.LENGTH_SHORT).show()
+            } else {
+                session?.controller?.setClipboard(text, paste = true)
+                Toast.makeText(this, "DeX에 붙여넣었습니다.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    // Physical USB/Bluetooth keys (including keys injected by an outer Mac scrcpy
+    // session) go to DeX. Keep phone-level media/power/volume controls local.
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val phoneSystemKey = event.keyCode in setOf(
+            KeyEvent.KEYCODE_POWER,
+            KeyEvent.KEYCODE_VOLUME_UP,
+            KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_VOLUME_MUTE,
+            KeyEvent.KEYCODE_BRIGHTNESS_UP,
+            KeyEvent.KEYCODE_BRIGHTNESS_DOWN,
+            KeyEvent.KEYCODE_CAMERA,
+        )
+        if (!phoneSystemKey && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
+            session?.controller?.sendKeyEvent(
+                event.action,
+                event.keyCode,
+                event.repeatCount,
+                event.metaState
+            )
             return true
         }
-        return super.onKeyDown(keyCode, event)
+        return super.dispatchKeyEvent(event)
     }
 
     @Deprecated("Deprecated in Java")

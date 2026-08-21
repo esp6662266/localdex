@@ -5,6 +5,7 @@ import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbStream
 import kotlinx.coroutines.*
 import java.io.InputStream
+import kotlin.random.Random
 
 /**
  * ADB plumbing over the device's own wireless debugging, ported from anyapk.
@@ -174,20 +175,29 @@ object Adb {
         command: String,
         timeoutMs: Long = SHELL_READ_TIMEOUT_MS
     ): String = withContext(Dispatchers.IO) {
-        manager.openStream("exec:$command").use { stream ->
-            readAll(stream, timeoutMs)
+        // Some Android ADB implementations leave an exec stream open after the shell
+        // process has finished. Append a per-call marker so successful commands return
+        // immediately instead of paying the full five-second read timeout.
+        val marker = "LOCALDEX_SHELL_DONE_${Random.nextInt().toUInt().toString(16)}"
+        val markedCommand = "$command; _localdex_status=\$?; " +
+            "printf '\\n$marker:%s\\n' \"\$_localdex_status\""
+        manager.openStream("exec:$markedCommand").use { stream ->
+            readUntilShellMarker(stream, marker, timeoutMs)
         }
     }
 
-    private suspend fun readAll(stream: AdbStream, timeoutMs: Long): String {
+    private suspend fun readUntilShellMarker(
+        stream: AdbStream,
+        marker: String,
+        timeoutMs: Long
+    ): String {
         val output = StringBuilder()
         val input = stream.openInputStream()
         val buffer = ByteArray(4096)
 
-        withTimeoutOrNull(timeoutMs) {
+        val completed = withTimeoutOrNull(timeoutMs) {
             runInterruptible {
-                var found = false
-                while (!found) {
+                while (true) {
                     val read = try {
                         input.read(buffer)
                     } catch (e: java.io.IOException) {
@@ -195,11 +205,27 @@ object Adb {
                     }
                     if (read <= 0) break
                     output.append(String(buffer, 0, read))
+                    val markerIndex = output.indexOf(marker)
+                    if (markerIndex >= 0) {
+                        val statusStart = markerIndex + marker.length + 1
+                        val statusEnd = output.indexOf("\n", statusStart)
+                        if (statusEnd < 0) continue
+                        val statusText = output.substring(statusStart, statusEnd).trim()
+                        val commandOutput = output.substring(0, markerIndex).trim()
+                        val status = statusText.toIntOrNull()
+                            ?: throw java.io.IOException("Invalid ADB shell completion status")
+                        if (status != 0) {
+                            throw java.io.IOException(
+                                "Shell command failed ($status): ${commandOutput.takeLast(500)}"
+                            )
+                        }
+                        return@runInterruptible commandOutput
+                    }
                 }
+                throw java.io.IOException("ADB shell stream ended before its completion marker")
             }
         }
-
-        return output.toString().trim()
+        return completed ?: throw java.io.IOException("ADB shell command timed out")
     }
 
     /**

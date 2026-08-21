@@ -1,6 +1,10 @@
 package com.localdex.scrcpy
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
 import com.localdex.Adb
@@ -46,6 +50,7 @@ class ScrcpySession(
 
         private const val CONNECT_RETRIES = 40
         private const val CONNECT_RETRY_DELAY_MS = 250L
+        private const val SESSION_SCREEN_TIMEOUT_MS = 600_000L
 
         /** The one live session, owned by DexService. */
         @Volatile
@@ -66,11 +71,16 @@ class ScrcpySession(
     private var shellStream: AdbStream? = null
     private var videoStream: AdbStream? = null
     private var controlStream: AdbStream? = null
+    private var audioStream: AdbStream? = null
     private var previousFreeformSupport: String? = null
+    private var previousScreenTimeout: String? = null
+    private var previousShowImeWithHardKeyboard: String? = null
 
     var videoDecoder: VideoDecoder? = null
         private set
     var controller: Controller? = null
+        private set
+    var audioPlayer: AudioPlayer? = null
         private set
 
     @Volatile
@@ -146,6 +156,45 @@ class ScrcpySession(
             Log.i(TAG, "Recovered stale freeform setting: $pendingValue")
         }
 
+        Prefs.getPendingScreenTimeoutRestore(context)?.let { pendingValue ->
+            restoreScreenTimeout(manager, pendingValue)
+            Prefs.clearPendingScreenTimeoutRestore(context)
+            Log.i(TAG, "Recovered stale screen timeout: $pendingValue")
+        }
+        Prefs.getPendingImeRestore(context)?.let { pendingValue ->
+            restoreShowImeSetting(manager, pendingValue)
+            Prefs.clearPendingImeRestore(context)
+            Log.i(TAG, "Recovered stale hardware-keyboard IME setting: $pendingValue")
+        }
+
+        try {
+            previousScreenTimeout = Adb.runShell(
+                manager, "settings get system screen_off_timeout"
+            ).trim().takeIf { it.toLongOrNull() != null }
+            previousScreenTimeout?.let {
+                Prefs.setPendingScreenTimeoutRestore(context, it)
+                Adb.runShell(
+                    manager,
+                    "settings put system screen_off_timeout $SESSION_SCREEN_TIMEOUT_MS"
+                )
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not apply the temporary screen timeout", e)
+        }
+
+        try {
+            previousShowImeWithHardKeyboard = Adb.runShell(
+                manager, "settings get secure show_ime_with_hard_keyboard"
+            ).trim()
+            Prefs.setPendingImeRestore(
+                context,
+                previousShowImeWithHardKeyboard ?: "null"
+            )
+            Adb.runShell(manager, "settings put secure show_ime_with_hard_keyboard 1")
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not enable the temporary on-screen keyboard setting", e)
+        }
+
         // "Enable freeform windows" (a standard developer option). Without it, apps on
         // the DeX display open full screen with no window controls. Takes effect for
         // newly started apps; some builds want a reboot.
@@ -163,7 +212,7 @@ class ScrcpySession(
         val scidHex = String.format("%08x", scid)
         val command = "CLASSPATH=$serverRemotePath app_process / com.genymobile.scrcpy.Server " +
             "$SERVER_VERSION scid=$scidHex log_level=info " +
-            "video=true audio=false control=true video_codec=h264 cleanup=false " +
+            "video=true audio=true audio_codec=raw control=true video_codec=h264 cleanup=false " +
             "tunnel_forward=true send_device_meta=false send_dummy_byte=false " +
             "new_display=$displaySpec"
 
@@ -177,6 +226,9 @@ class ScrcpySession(
         val video = connectWithRetry(manager, socketName)
         videoStream = video
         checkNotStopped(video)
+        val audio = connectWithRetry(manager, socketName, retries = 8)
+        audioStream = audio
+        checkNotStopped(audio)
         val control = connectWithRetry(manager, socketName, retries = 8)
         controlStream = control
         checkNotStopped(control)
@@ -193,7 +245,27 @@ class ScrcpySession(
         videoDecoder = decoder
         decoder.start()
 
-        val ctrl = Controller(control.openOutputStream(), control.openInputStream())
+        val player = AudioPlayer(
+            input = audio.openInputStream(),
+            onUnavailable = { reason -> Log.w(TAG, "Audio unavailable: $reason") },
+        )
+        audioPlayer = player
+        player.start()
+
+        val ctrl = Controller(
+            control.openOutputStream(),
+            control.openInputStream(),
+            onClipboard = { text ->
+                Handler(Looper.getMainLooper()).post {
+                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                    val currentText = clipboard.primaryClip
+                        ?.getItemAt(0)?.coerceToText(context)?.toString()
+                    if (currentText != text) {
+                        clipboard.setPrimaryClip(ClipData.newPlainText("DeX", text))
+                    }
+                }
+            }
+        )
         controller = ctrl
         ctrl.start()
 
@@ -342,9 +414,10 @@ class ScrcpySession(
 
         scope.launch {
             videoDecoder?.stop()
+            audioPlayer?.stop()
             controller?.stop()
 
-            listOf(videoStream, controlStream, shellStream).forEach { stream ->
+            listOf(videoStream, audioStream, controlStream, shellStream).forEach { stream ->
                 try {
                     stream?.close()
                 } catch (e: Exception) {
@@ -359,6 +432,23 @@ class ScrcpySession(
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "Could not restore freeform setting", e)
+            }
+
+            try {
+                manager?.let { adb ->
+                    restoreScreenTimeout(adb, previousScreenTimeout)
+                    Prefs.clearPendingScreenTimeoutRestore(context)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not restore screen timeout", e)
+            }
+            try {
+                manager?.let { adb ->
+                    restoreShowImeSetting(adb, previousShowImeWithHardKeyboard)
+                    Prefs.clearPendingImeRestore(context)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not restore hardware-keyboard IME setting", e)
             }
 
             try {
@@ -383,6 +473,27 @@ class ScrcpySession(
                 "settings put global enable_freeform_support $previousValue"
             )
             else -> Adb.runShell(adb, "settings delete global enable_freeform_support")
+        }
+    }
+
+    private suspend fun restoreScreenTimeout(
+        adb: AbsAdbConnectionManager,
+        previousValue: String?
+    ) {
+        val timeout = previousValue?.toLongOrNull() ?: return
+        Adb.runShell(adb, "settings put system screen_off_timeout $timeout")
+    }
+
+    private suspend fun restoreShowImeSetting(
+        adb: AbsAdbConnectionManager,
+        previousValue: String?
+    ) {
+        when (previousValue) {
+            "0", "1" -> Adb.runShell(
+                adb,
+                "settings put secure show_ime_with_hard_keyboard $previousValue"
+            )
+            else -> Adb.runShell(adb, "settings delete secure show_ime_with_hard_keyboard")
         }
     }
 }

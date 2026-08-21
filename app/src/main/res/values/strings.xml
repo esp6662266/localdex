@@ -16,4 +16,6 @@
     <string name="cancel">취소</string>
     <string name="retry">다시 시도</string>
     <string name="reply">코드 입력</string>
+    <string name="open_keyboard">DeX 키보드 열기</string>
+    <string name="paste_clipboard">클립보드를 DeX에 붙여넣기</string>
 </resources>

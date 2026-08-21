@@ -105,7 +105,7 @@ the protocol is implemented in `app/src/main/java/com/localdex/scrcpy/`:
 
 - **Server start** (over an ADB `shell:` stream):
   `CLASSPATH=… app_process / com.genymobile.scrcpy.Server 4.1 scid=<8hex>
-  log_level=info video=true audio=false control=true video_codec=h264
+  log_level=info video=true audio=true audio_codec=raw control=true video_codec=h264
   tunnel_forward=true send_device_meta=false send_dummy_byte=false cleanup=false
   new_display=<spec>`. The version argument must exactly match the bundled
   server. With `tunnel_forward=true` the server listens on the abstract socket
@@ -122,7 +122,12 @@ the protocol is implemented in `app/src/main/java/com/localdex/scrcpy/`:
 - **Control messages**: `INJECT_TOUCH_EVENT` (32 bytes), `INJECT_KEYCODE`
   (14 bytes), `INJECT_SCROLL_EVENT` (21 bytes; scroll values are i16
   fixed-point over the range [-16, 16]). Device messages arriving on the
-  control socket (clipboard etc.) are drained and discarded.
+  control socket messages are framed and parsed for clipboard synchronization.
+
+Audio uses scrcpy raw PCM packets (48 kHz, stereo, signed 16-bit little-endian)
+and an Android `AudioTrack`. LocalDex playback opts out of playback capture to
+avoid capturing itself. The viewer forwards physical key events directly and
+uses a hidden IME target so composed Hangul is sent only after composition.
 
 ## Input model: virtual mouse
 
